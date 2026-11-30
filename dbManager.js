@@ -479,12 +479,14 @@ class DatabaseManager {
         coeficient_of_nds DECIMAL,
         cost_of_electricity_per_day INTEGER,
         galvanized_value INTEGER,
+        paint_value INTEGER DEFAULT 0,
         number_of_days_per_shift INTEGER,
         number_of_hours_per_shift INTEGER,
         rental_cost_per_day INTEGER,
         profitability_coeficient DECIMAL,
         title VARCHAR(255),
         transport_value INTEGER,
+        delivery_value INTEGER DEFAULT 0,
         date_of_creation TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
         last_edit_date TIMESTAMP,
         parent_calculation_id INTEGER,
@@ -684,6 +686,19 @@ class DatabaseManager {
         console.log(`   Создаем недостающие таблицы...`);
         await this.createTablesProgrammatically(client, schemaName);
         console.log(`✅ Недостающие таблицы в схеме ${schemaName} созданы`);
+      }
+
+      // Columns added after initial schema (CREATE TABLE IF NOT EXISTS won't alter existing tables)
+      const columnAlters = [
+        `ALTER TABLE ${schemaName}.calculation ADD COLUMN IF NOT EXISTS paint_value INTEGER DEFAULT 0`,
+        `ALTER TABLE ${schemaName}.calculation ADD COLUMN IF NOT EXISTS delivery_value INTEGER DEFAULT 0`
+      ];
+      for (const alterQuery of columnAlters) {
+        try {
+          await client.query(alterQuery);
+        } catch (alterError) {
+          console.error(`❌ Ошибка ALTER в схеме ${schemaName}:`, alterError.message);
+        }
       }
     } catch (error) {
       console.error(`❌ Ошибка при проверке таблиц в схеме ${schemaName}:`, error.message);

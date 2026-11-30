@@ -255,17 +255,37 @@ def match_score(plan_key: str, fact_key: str) -> float:
     return 50.0 + ratio * 40.0
 
 
-def discover_jobs(include_skipped: bool = False, max_size_mb: float = 2.0):
-    """Build import jobs from calculations-src Excel files."""
+def _is_plan_name(name: str) -> bool:
+    return name.lower().startswith("план")
+
+
+def _is_fact_name(name: str) -> bool:
+    # Accept both «Факт_…» and uppercase «ФАКТ_…»
+    return name.lower().startswith("факт")
+
+
+def discover_jobs(
+    include_skipped: bool = False,
+    max_size_mb: float = 2.0,
+    subdir: str | None = None,
+):
+    """Build import jobs from calculations-src Excel files.
+
+    If subdir is set (e.g. \"2026\"), only files under that relative folder are used.
+    """
+    root = FOR_TESTING / subdir if subdir else FOR_TESTING
+    if not root.exists():
+        raise FileNotFoundError(f"Import source not found: {root}")
+
     files = []
     skipped_large = []
-    for p in sorted(FOR_TESTING.rglob("*.xlsx")):
+    for p in sorted(root.rglob("*.xlsx")):
         if p.name.startswith("."):
             continue
         # Quarantine / helper folders (e.g. _not-imported)
         if any(part in SKIP_DIRS for part in p.parts):
             continue
-        if not (p.name.startswith("План") or p.name.startswith("Факт")):
+        if not (_is_plan_name(p.name) or _is_fact_name(p.name)):
             continue
         if not include_skipped and p.name in SKIP_NAMES:
             continue
@@ -279,8 +299,8 @@ def discover_jobs(include_skipped: bool = False, max_size_mb: float = 2.0):
         for name, sz in skipped_large:
             print(f"  - {name} ({sz}MB)")
 
-    plans = [p for p in files if p.name.startswith("План")]
-    facts = [p for p in files if p.name.startswith("Факт")]
+    plans = [p for p in files if _is_plan_name(p.name)]
+    facts = [p for p in files if _is_fact_name(p.name)]
 
     used_facts = set()
     jobs = []
@@ -651,25 +671,11 @@ def parse_cost_items(rows, start, end, section_title: str):
     return items
 
 
-def parse_workers(rows, start, end):
-    """Parse ЗП ЦЕХ.
-
-    Layout A (common): G='ЦЕХ', H='час', rows name@G hours@H day@I total@K
-    Layout днепр:     H='ЦЕХ', I='чел/смен', rows name@H hours@I day@J total@L(K)
-    """
-    r0, header = find_row(rows, start, end, _is_cex_header_row)
-    if r0 is None:
-        return [], 8
-    header = pad_row(header)
-    # name in G when header ЦЕХ is in G; name in H when header ЦЕХ is in H
-    shifted = isinstance(header[7], str) and _norm_section_label(header[7]) == "цех"
-    hours_per_shift = 8
-    for r, vals in iter_block(rows, max(start, r0 - 5), r0):
-        if num(vals[9]) == 8:
-            hours_per_shift = 8
+def _parse_workers_segment(rows, r0, seg_end, shifted: bool) -> list[dict]:
+    """Parse one ЦЕХ wage table body (rows after header r0, up to seg_end inclusive)."""
     workers = []
     empty_streak = 0
-    for r, vals in iter_block(rows, r0 + 1, end):
+    for r, vals in iter_block(rows, r0 + 1, seg_end):
         vals = pad_row(vals)
         if shifted:
             name = vals[7]
@@ -684,6 +690,7 @@ def parse_workers(rows, start, end):
             total = num(vals[10])
             hour_rate = num(vals[9])
         if isinstance(name, str) and _norm_section_label(name) == "цех":
+            # Next ЦЕХ header belongs to another segment — stop this one.
             break
         # contractor / other tables after workers
         if isinstance(name, str) and (
@@ -722,6 +729,34 @@ def parse_workers(rows, start, end):
                 "total": int(round(total)) if total is not None else None,
             }
         )
+    return workers
+
+
+def parse_workers(rows, start, end):
+    """Parse ЗП ЦЕХ.
+
+    Layout A (common): G='ЦЕХ', H='час', rows name@G hours@H day@I total@K
+    Layout днепр:     H='ЦЕХ', I='чел/смен', rows name@H hours@I day@J total@L(K)
+
+    Fact workbooks often have several ЦЕХ tables (one per period) — merge all of them.
+    """
+    header_rows = [r for r, vals in iter_block(rows, start, end) if _is_cex_header_row(vals)]
+    if not header_rows:
+        return [], 8
+
+    r_first = header_rows[0]
+    hours_per_shift = 8
+    for r, vals in iter_block(rows, max(start, r_first - 5), r_first):
+        if num(vals[9]) == 8:
+            hours_per_shift = 8
+
+    workers = []
+    for hi, r0 in enumerate(header_rows):
+        header = pad_row(rows.get(r0) or [])
+        # name in G when header ЦЕХ is in G; name in H when header ЦЕХ is in H
+        shifted = isinstance(header[7], str) and _norm_section_label(header[7]) == "цех"
+        seg_end = (header_rows[hi + 1] - 1) if hi + 1 < len(header_rows) else end
+        workers.extend(_parse_workers_segment(rows, r0, seg_end, shifted))
     return workers, hours_per_shift
 
 
@@ -749,9 +784,10 @@ def parse_itr(rows, start, end):
     return items, itr_days or 1
 
 
-# Left-column cost labels → galvanizedValue / transportValue.
+# Left-column cost labels → galvanizedValue / transportValue / paintValue / deliveryValue.
 # Keys: lowercased, ё→е, stripped; trailing ":" ignored at match time.
 # Excel often uses short / alternate spellings instead of «Оцинковка» / «Транспорт».
+# «Покраска» / «Доставка» are separate fields (same cost-summary slot as оцинковка/транспорт).
 GALVANIZED_LABEL_ALIASES = frozenset(
     {
         "оцинковка",
@@ -792,6 +828,19 @@ def is_transport_label(label: str) -> bool:
     return low.startswith("транспорт оцинк")
 
 
+def is_paint_label(label: str) -> bool:
+    """Cost-summary paint row: «Покраска», «Покраска + песок» — not detail lines."""
+    low = _norm_cost_label(label)
+    if low == "покраска":
+        return True
+    return low.startswith("покраска +") or low.startswith("покраска+")
+
+
+def is_delivery_label(label: str) -> bool:
+    """Cost-summary delivery row: «Доставка», «Доставка Залесье», …"""
+    return _norm_cost_label(label).startswith("доставка")
+
+
 SPEC_STOP_NAMES = {
     "Металл",
     "Метизы",
@@ -810,7 +859,9 @@ SPEC_STOP_NAMES = {
     "Эл эн",
     "Рентабельность",
     "Покраска + песок",
+    "Покраска",
     "Доставка Залесье",
+    "Доставка",
     "материал",
     "переработка",
     "рент",
@@ -1101,8 +1152,7 @@ def parse_variables(rows, start, end, itr_days: float):
     el = left("Эл эн")
     rent = left("Рентабельность")
 
-    # Scan cost-summary left column once: aliases for Оцинковка / Транспорт,
-    # plus paint → galvanized and delivery → transport extras.
+    # Scan cost-summary left column once: Оцинковка / Транспорт / Покраска / Доставка.
     # Stop at материал/Итого so detail rows (e.g. «покраска работа 2слоя») are skipped.
     galvanized = 0.0
     transport = 0.0
@@ -1123,13 +1173,10 @@ def parse_variables(rows, start, end, itr_days: float):
             galvanized += v
         elif is_transport_label(low):
             transport += v
-        elif low == "покраска + песок" or low.startswith("покраска +") or low.startswith("покраска+"):
+        elif is_paint_label(low):
             paint += v
-        elif low.startswith("доставка"):
+        elif is_delivery_label(low):
             delivery += v
-
-    galvanized = (galvanized or 0) + paint
-    transport = (transport or 0) + delivery
 
     def rate_per_day(row_vals, itr_days_val: float):
         """Prefer Excel column C (total) when it disagrees with D * days.
@@ -1158,7 +1205,9 @@ def parse_variables(rows, start, end, itr_days: float):
     return {
         # DB columns for these scalars are INTEGER
         "galvanizedValue": int(round(galvanized or 0)),
+        "paintValue": int(round(paint or 0)),
         "transportValue": int(round(transport or 0)),
+        "deliveryValue": int(round(delivery or 0)),
         "rentalCostPerDay": int(round(rental_per_day or 0)),
         "costOfElectricityPerDay": int(round(elec_per_day or 0)),
         "profitabilityCoeficient": profit or 0,
@@ -1280,42 +1329,44 @@ def parse_itr_b(rows, start, end):
 
 
 def parse_workers_b(rows, start, end):
-    r0, _ = find_row(
-        rows,
-        start,
-        end,
-        lambda v: isinstance(v[6], str) and ("Фамилия" in v[6] or v[6] == "ЦЕХ"),
-    )
+    """Parse layout-B ЦЕХ / Фамилия wage tables; merge all such tables in the block."""
+    header_rows = [
+        r
+        for r, vals in iter_block(rows, start, end)
+        if isinstance(pad_row(vals)[6], str)
+        and ("Фамилия" in pad_row(vals)[6] or pad_row(vals)[6] == "ЦЕХ")
+    ]
     workers = []
     hours_per_shift = 8
-    if r0 is None:
+    if not header_rows:
         return workers, hours_per_shift
-    for r, vals in iter_block(rows, r0 + 1, end):
-        vals = pad_row(vals)
-        name = vals[6]
-        if name in (None, "", "ЦЕХ"):
-            if workers:
-                break
-            continue
-        hours = num(vals[7])
-        day = num(vals[8])
-        total = num(vals[9])
-        if hours is None or day is None:
-            continue
-        if hours == 0:
-            continue
-        # numbered anonymous rows -> Worker N
-        if isinstance(name, (int, float)):
-            name = f"Рабочий {int(name)}"
-        workers.append(
-            {
-                "name": map_name(str(name)),
-                "numberOfHoursWorked": int(round(hours)),
-                "salaryPerDay": int(round(day)),
-                "salaryPerHour": int(round(day / hours_per_shift)),
-                "total": int(round(total)) if total is not None else None,
-            }
-        )
+
+    for hi, r0 in enumerate(header_rows):
+        seg_end = (header_rows[hi + 1] - 1) if hi + 1 < len(header_rows) else end
+        for r, vals in iter_block(rows, r0 + 1, seg_end):
+            vals = pad_row(vals)
+            name = vals[6]
+            if name in (None, "", "ЦЕХ") or (isinstance(name, str) and "Фамилия" in name):
+                continue
+            hours = num(vals[7])
+            day = num(vals[8])
+            total = num(vals[9])
+            if hours is None or day is None:
+                continue
+            if hours == 0:
+                continue
+            # numbered anonymous rows -> Worker N
+            if isinstance(name, (int, float)):
+                name = f"Рабочий {int(name)}"
+            workers.append(
+                {
+                    "name": map_name(str(name)),
+                    "numberOfHoursWorked": int(round(hours)),
+                    "salaryPerDay": int(round(day)),
+                    "salaryPerHour": int(round(day / hours_per_shift)),
+                    "total": int(round(total)) if total is not None else None,
+                }
+            )
     return workers, hours_per_shift
 
 
@@ -1351,13 +1402,10 @@ def parse_variables_b(rows, start, end, itr_days: float):
             galvanized += v
         elif is_transport_label(low):
             transport += v
-        elif low == "покраска + песок" or low.startswith("покраска +") or low.startswith("покраска+"):
+        elif is_paint_label(low):
             paint += v
-        elif low.startswith("доставка"):
+        elif is_delivery_label(low):
             delivery += v
-
-    galvanized = (galvanized or 0) + paint
-    transport = (transport or 0) + delivery
 
     def rate_per_day(row_vals, itr_days_val: float):
         if not row_vals:
@@ -1385,7 +1433,9 @@ def parse_variables_b(rows, start, end, itr_days: float):
 
     return {
         "galvanizedValue": int(round(galvanized or 0)),
+        "paintValue": int(round(paint or 0)),
         "transportValue": int(round(transport or 0)),
+        "deliveryValue": int(round(delivery or 0)),
         "rentalCostPerDay": int(round(rental_per_day or 0)),
         "costOfElectricityPerDay": int(round(elec_per_day or 0)),
         "profitabilityCoeficient": profit or 0,
@@ -1745,6 +1795,8 @@ def compute_totals(payload: dict) -> dict:
     if payload.get("isHardwareEnabled") is True:
         hardware = 0.0
 
+    paint = float(payload.get("paintValue") or 0)
+    delivery = float(payload.get("deliveryValue") or 0)
     base = (
         metal
         + hardware
@@ -1752,7 +1804,9 @@ def compute_totals(payload: dict) -> dict:
         + w_tax
         + i_tax
         + payload["galvanizedValue"]
+        + paint
         + payload["transportValue"]
+        + delivery
         + payload["rentalCostPerDay"] * itr_days
         + payload["costOfElectricityPerDay"] * itr_days
     )
@@ -1771,7 +1825,9 @@ def compute_totals(payload: dict) -> dict:
         + w_tax
         + i_tax
         + payload["galvanizedValue"]
+        + paint
         + payload["transportValue"]
+        + delivery
         + payload["rentalCostPerDay"] * itr_days
         + payload["costOfElectricityPerDay"] * itr_days
     )
@@ -2890,6 +2946,11 @@ def main():
     parser.add_argument("--api", default=API_BASE)
     parser.add_argument("--reference-only", action="store_true", help="Only the 2 test1 pairs")
     parser.add_argument("--include-skipped", action="store_true", help="Also re-import test1 pairs")
+    parser.add_argument(
+        "--subdir",
+        default=None,
+        help="Only import from calculations-src/<subdir> (e.g. 2026)",
+    )
     parser.add_argument("--limit", type=int, default=0, help="Max jobs to process")
     parser.add_argument("--max-size-mb", type=float, default=2.0, help="Skip xlsx larger than this (0=no limit)")
     parser.add_argument(
@@ -2949,7 +3010,11 @@ def main():
                 }
             )
     else:
-        jobs = discover_jobs(include_skipped=args.include_skipped, max_size_mb=args.max_size_mb)
+        jobs = discover_jobs(
+            include_skipped=args.include_skipped,
+            max_size_mb=args.max_size_mb,
+            subdir=args.subdir,
+        )
 
     if args.limit:
         jobs = jobs[: args.limit]

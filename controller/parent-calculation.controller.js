@@ -93,23 +93,25 @@ class ParentCalculationController {
 
         const newCalcResult = await req.userDb.query(
           `INSERT INTO calculation (
-            itr_worked_days, coeficient_of_nds, cost_of_electricity_per_day, galvanized_value,
+            itr_worked_days, coeficient_of_nds, cost_of_electricity_per_day, galvanized_value, paint_value,
             number_of_days_per_shift, number_of_hours_per_shift, rental_cost_per_day, profitability_coeficient,
-            title, transport_value, date_of_creation, last_edit_date, parent_calculation_id, calculation_type,
+            title, transport_value, delivery_value, date_of_creation, last_edit_date, parent_calculation_id, calculation_type,
             consumables_data, hardware_data, metal_data, total_metal_per_item, total_processing_per_item,
             total_profitability_per_item, total, is_metal_enabled, is_hardware_enabled
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) RETURNING *`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25) RETURNING *`,
           [
             calc.itr_worked_days,
             calc.coeficient_of_nds,
             calc.cost_of_electricity_per_day,
             calc.galvanized_value,
+            calc.paint_value || 0,
             calc.number_of_days_per_shift,
             calc.number_of_hours_per_shift,
             calc.rental_cost_per_day,
             calc.profitability_coeficient,
             calc.title,
             calc.transport_value,
+            calc.delivery_value || 0,
             calc.date_of_creation,
             calc.last_edit_date,
             newParent.id,
